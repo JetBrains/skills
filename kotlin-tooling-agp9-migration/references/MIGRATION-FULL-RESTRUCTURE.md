@@ -6,6 +6,8 @@ This guide covers the complete extraction of platform-specific entry points from
 
 ## Target Architecture
 
+If the project includes a server, use the [server variant](#variant-server-backend-module) for client paths and Gradle dependencies throughout this guide.
+
 ```
 shared/                    # KMP library (all shared code)
   build.gradle.kts         # kotlin.multiplatform + com.android.kotlin.multiplatform.library
@@ -387,15 +389,31 @@ This variant is useful when:
 
 ## Variant: Server (Backend Module)
 
-For projects that include a Ktor/Spring server:
+For a Ktor or Spring server, keep `server/` and `core/` at the root and move all client modules under `app/`:
 
 ```
-shared/                     # KMP library (shared models, API contracts)
-androidApp/
-iosApp/
+core/                       # KMP library (models, validation, API contracts)
+  src/commonMain/kotlin/
+app/
+  shared/                   # Client-only KMP logic and UI
+  androidApp/
+  desktopApp/               # If present
+  webApp/                   # If present
+  iosApp/                   # Xcode project
 server/                     # JVM server application
   build.gradle.kts          # kotlin("jvm") + ktor/spring plugin
   src/main/kotlin/
+```
+
+Move models, validation and API contracts used by both sides into `core/src/commonMain/kotlin/`. Configure `core` with `jvm()` for the server and matching targets for every client platform.
+
+In `app/shared/build.gradle.kts`, add `implementation(project(":core"))` to `commonMain.dependencies`. Update the Android, desktop and web modules to depend on `project(":app:shared")`.
+
+For `app/iosApp/`, update the Xcode Run Script to reach the root Gradle wrapper:
+
+```bash
+cd "$SRCROOT/../.."
+./gradlew :app:shared:embedAndSignAppleFrameworkForXcode
 ```
 
 ### server/build.gradle.kts
@@ -412,16 +430,12 @@ application {
 }
 
 dependencies {
-    implementation(project(":shared"))
+    implementation(project(":core"))
     implementation(libs.ktor.server.core)
     implementation(libs.ktor.server.netty)
     implementation(libs.logback.classic)
 }
 ```
-
-The server module is a plain JVM module. It depends on `:shared` for common models and API contracts. It is unaffected by the AGP 9.0 migration except that:
-- If shared previously had a `jvm()` target that the server depended on, verify it still exists after restructuring.
-- If shared was renamed, update the dependency path.
 
 ---
 
@@ -455,7 +469,17 @@ include(":shared")
 include(":androidApp")
 include(":desktopApp")
 include(":webApp")
-// include(":server")    // if applicable
+```
+
+For the server variant, replace the `include` lines above with the following, omitting unused platforms. The iOS Xcode project needs no Gradle include.
+
+```kotlin
+include(":core")
+include(":server")
+include(":app:shared")
+include(":app:androidApp")
+include(":app:desktopApp")
+include(":app:webApp")
 ```
 
 ---
@@ -472,7 +496,8 @@ include(":webApp")
 - [ ] Convert shared to KMP library plugin (`com.android.kotlin.multiplatform.library`)
 - [ ] Remove platform app targets from shared (keep only library targets)
 - [ ] Update all `settings.gradle.kts` includes
-- [ ] Update all `project(":composeApp")` references to `project(":shared")`
+- [ ] Update client dependencies from `project(":composeApp")` to `project(":shared")` or `project(":app:shared")` for the server variant
+- [ ] For the server variant, run `./gradlew projects` and verify the paths above. Check that `./gradlew :server:dependencies --configuration runtimeClasspath` lists `:core` and no client modules.
 - [ ] Update Xcode project (framework name, Gradle task path, Swift imports)
 - [ ] Verify each app module builds independently
 - [ ] Run all platform targets to confirm functionality
