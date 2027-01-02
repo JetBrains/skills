@@ -76,6 +76,7 @@ query(
           originalStartLine
           resolvedBy { login }
           comments(first: 100) {
+            pageInfo { hasNextPage endCursor }
             nodes {
               id
               body
@@ -84,6 +85,25 @@ query(
               author { login }
             }
           }
+        }
+      }
+    }
+  }
+}
+"""
+
+THREAD_COMMENTS_QUERY = """\
+query($threadId: ID!, $cursor: String!) {
+  node(id: $threadId) {
+    ... on PullRequestReviewThread {
+      comments(first: 100, after: $cursor) {
+        pageInfo { hasNextPage endCursor }
+        nodes {
+          id
+          body
+          createdAt
+          updatedAt
+          author { login }
         }
       }
     }
@@ -167,6 +187,31 @@ def gh_api_graphql(
     return _run_json(cmd, stdin=QUERY)
 
 
+def _complete_thread(thread: dict[str, Any]) -> None:
+    thread_id = thread["id"]
+    comments = thread["comments"]
+    info = comments.pop("pageInfo")
+    seen = set()
+    while info["hasNextPage"]:
+        cursor = info["endCursor"]
+        if not cursor or cursor in seen:
+            raise RuntimeError(f"Incomplete comments for thread {thread_id}: invalid cursor")
+        seen.add(cursor)
+        cmd = [
+            "gh", "api", "graphql", "-F", "query=@-",
+            "-f", f"threadId={thread_id}", "-f", f"cursor={cursor}",
+        ]
+        try:
+            payload = _run_json(cmd, stdin=THREAD_COMMENTS_QUERY)
+            if payload.get("errors"):
+                raise RuntimeError(json.dumps(payload["errors"]))
+            page = payload["data"]["node"]["comments"]
+            comments["nodes"].extend(page["nodes"])
+            info = page["pageInfo"]
+        except (RuntimeError, KeyError, TypeError) as exc:
+            raise RuntimeError(f"Incomplete comments for thread {thread_id}: {exc}") from exc
+
+
 def fetch_all(owner: str, repo: str, number: int) -> dict[str, Any]:
     conversation_comments: list[dict[str, Any]] = []
     reviews: list[dict[str, Any]] = []
@@ -193,7 +238,8 @@ def fetch_all(owner: str, repo: str, number: int) -> dict[str, Any]:
             raise RuntimeError(f"GitHub GraphQL errors:\n{json.dumps(payload['errors'], indent=2)}")
 
         pr = payload["data"]["repository"]["pullRequest"]
-        if pr_meta is None:
+        first_page = pr_meta is None
+        if first_page:
             pr_meta = {
                 "number": pr["number"],
                 "url": pr["url"],
@@ -207,13 +253,18 @@ def fetch_all(owner: str, repo: str, number: int) -> dict[str, Any]:
         r = pr["reviews"]
         t = pr["reviewThreads"]
 
-        conversation_comments.extend(c.get("nodes") or [])
-        reviews.extend(r.get("nodes") or [])
-        review_threads.extend(t.get("nodes") or [])
-
-        comments_cursor = c["pageInfo"]["endCursor"] if c["pageInfo"]["hasNextPage"] else None
-        reviews_cursor = r["pageInfo"]["endCursor"] if r["pageInfo"]["hasNextPage"] else None
-        threads_cursor = t["pageInfo"]["endCursor"] if t["pageInfo"]["hasNextPage"] else None
+        # A finished connection is queried from the start while others advance.
+        if first_page or comments_cursor:
+            conversation_comments.extend(c.get("nodes") or [])
+            comments_cursor = c["pageInfo"]["endCursor"] if c["pageInfo"]["hasNextPage"] else None
+        if first_page or reviews_cursor:
+            reviews.extend(r.get("nodes") or [])
+            reviews_cursor = r["pageInfo"]["endCursor"] if r["pageInfo"]["hasNextPage"] else None
+        if first_page or threads_cursor:
+            for thread in t.get("nodes") or []:
+                _complete_thread(thread)
+                review_threads.append(thread)
+            threads_cursor = t["pageInfo"]["endCursor"] if t["pageInfo"]["hasNextPage"] else None
 
         has_more_pages = bool(comments_cursor or reviews_cursor or threads_cursor)
 
